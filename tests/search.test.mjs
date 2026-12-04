@@ -19,7 +19,7 @@ const best = { id: 'two', title: '单车', channel: '陈奕迅', duration: 216, 
 const output = (...items) => ({ exitCode: 0, stdout: items.map(item => JSON.stringify(item)).join('\n'), stderr: '' });
 const failure = stderr => ({ exitCode: 1, stdout: '', stderr });
 
-function fixture(respond) {
+function fixture(respond, logs = []) {
   const calls = [];
   let now = 1000;
   const context = createContext({
@@ -28,7 +28,7 @@ function fixture(respond) {
       storage: { get: async () => ({ proxy: 'http://proxy.test' }) },
       fs: { exists: async () => false },
       plugin: { getHostUrl: async () => '' },
-      log: { info() {}, warn() {}, error() {} },
+      log: { info: m => logs.push(`info:${m}`), warn: m => logs.push(`warn:${m}`), error() {} },
       command: {
         async exec(_program, args, { timeout }) {
           calls.push({ args, timeout });
@@ -111,4 +111,32 @@ test('an invalid host timeout header keeps the plugin within the default budget'
   const result = await h.search({ 'X-Plugin-Timeout-Ms': '6e4' });
   assert.equal(result.code, 404);
   assert.equal(h.calls[0].timeout, 28000);
+});
+
+test('voice search with only hint.title keeps a result whose title contains the song name', async () => {
+  const stage = { id: 'dd', title: 'DOUDOU丨《兰若度母》Stage Video', channel: 'DOUDOU Official', ie_key: 'Youtube', url: 'https://video.test/dd' };
+  const h = fixture((_call, index) => index === 1 ? output(stage) : failure('unexpected resolution'));
+  const result = await h.search({ 'X-Songloft-Resolve-Url': 'false' }, { keyword: '兰若度母', hint: { title: '兰若度母' } });
+  assert.equal(result.code, 0);
+  assert.equal(result.data.source_data.id, 'dd');
+});
+
+test('voice search ranks the clean result above accompaniment and logs every candidate score', async () => {
+  const karaoke = { id: 'k', title: '兰若度母 伴奏', ie_key: 'Youtube', url: 'https://video.test/k' };
+  const other = { id: 'o', title: '兰若度母心咒', ie_key: 'Youtube', url: 'https://video.test/o' };
+  const stage = { id: 'dd', title: 'DOUDOU丨《兰若度母》Stage Video', ie_key: 'Youtube', url: 'https://video.test/dd' };
+  const logs = [];
+  const h = fixture((_call, index) => index === 1 ? output(karaoke, other, stage) : failure('unexpected'), logs);
+  const result = await h.search({ 'X-Songloft-Resolve-Url': 'false' }, { keyword: '兰若度母', hint: { title: '兰若度母' } });
+  assert.equal(result.data.source_data.id, 'dd');
+  assert.equal(logs.filter(l => l.includes('候选评分')).length, 3);
+  assert.ok(logs.some(l => l.includes('丢弃') && l.includes('penalty:伴奏')));
+});
+
+test('a 404 caused by score filtering is logged at warn level', async () => {
+  const logs = [];
+  const h = fixture(() => output({ id: 'x', title: '完全无关', ie_key: 'Youtube', url: 'https://video.test/x' }), logs);
+  const result = await h.search({}, { keyword: '兰若度母', hint: { title: '兰若度母' } });
+  assert.equal(result.code, 404);
+  assert.ok(logs.some(l => l.startsWith('warn:') && l.includes('均低于匹配阈值')));
 });
